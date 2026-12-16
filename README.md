@@ -10,9 +10,19 @@
 - 这份快照无法覆盖其他区间、当月已删除资源、容器、权限不可见的用量、并行申请、卷性能、镜像许可和流量费用。请在控制台核对全租户历史用量、剩余额度和试用到期影响，必要时设置区间配额。PAYG 超额可扣费。只有接受这些风险后才将 `oci.accept_billing_risk` 设为布尔值 `true`。此设置持续有效。
 - 申请会附带启动卷、主 VNIC 和私网 IP，可选公网 IP。脚本不会新建 VCN、子网、网关或修改路由和安全规则。预先检查空闲地址、路由、SSH 来源及私网访问方式。RUNNING 只表示实例在运行，SSH 和 cloud-init 可能尚未就绪。
 
+## 从旧版升级前
+
+**先停用旧单元，再替换文件。** `Restart=no` 只控制退出后的重启，不会取消旧单元已有的开机启动设置。以下以 `oci-grabber.service` 为例，若曾改名，请使用实际单元名。
+
+1. 用 `systemctl cat oci-grabber.service` 和 `systemctl show oci-grabber.service -p FragmentPath -p User -p WorkingDirectory -p ExecStart` 定位旧单元及覆盖配置，记下实际工作目录。
+2. 执行 `sudo systemctl disable --now oci-grabber.service`，用 `systemctl is-active oci-grabber.service` 和 `systemctl is-enabled oci-grabber.service` 确认已停止且不再开机启动。也要停止手动运行的旧进程。
+3. 在旧 WorkingDirectory 核对并保留 `instance_details.json`、已有的 `grabber-state.json` 及任务日志。在 OCI 控制台核对实例、遗留卷和审计记录。若已经创建，停止再次申请。即使本地没有记录，也须先确认没有未决请求，结果不明时不要启动新任务。
+
+锁和记录检查只保护同一工作目录。例如旧版使用 `/home/opc`，新版样例使用 `/home/opc/Oracle_Grabber`，子目录运行时看不到父目录中的成功记录。脚本不会搜索用户目录或自动删除旧记录。已有未完成任务应在原目录按下文对账，切勿通过切换目录绕过保护。
+
 ## 配置与只读检查
 
-使用 Linux、Python 3.9+ 和独立普通用户。一个可信本地工作目录只放一个任务。升级前先停旧进程，核对历史实例、遗留卷和旧请求，保留原目录及状态。不要并行运行旧版。
+使用 Linux、Python 3.9+ 和独立普通用户。一个可信本地工作目录只放一个任务。升级用户先完成上面的旧任务核查。
 
 ```bash
 git clone https://github.com/ice-fortress/Oracle_Grabber.git
@@ -40,12 +50,12 @@ chmod 600 config.json
 | `telegram` | 仅当 `enabled` 为 true 时使用 `bot_token`、`chat_id`。只发送中文运行成功通知，不发名称或 OCID |
 | `retry` | 容量等待 min_interval_seconds 至 max_interval_seconds（默认 90–120 秒）。429 使用 rate_limit_initial_backoff_seconds 到 rate_limit_max_backoff_seconds（默认 60 到 600 秒）的指数退避，另加最多 10% 抖动，并遵守更长的 Retry-After。max_duration_hours 默认每次进程 96 小时 |
 
-旧配置的字段仍可用。缺少费用确认会阻止提交，缺少公网和通知开关均按关闭处理。旧版 `instance_details.json` 存在时停止，先在 OCI 人工核对既有实例，确定确实需要另一台才另设任务目录。旧版无记录也无法证明从未受理。
+旧配置的字段仍可用。缺少费用确认会阻止提交，缺少公网和通知开关均按关闭处理。当前工作目录存在旧版 `instance_details.json` 时停止。
 
 ```bash
 # 访问真实 OCI 只读 API，不写任务状态、不发通知、不建资源
 .venv/bin/python -IB oci_instance_grabber_v3.py --dry-run
-# 仅在核对并接受费用风险后运行，可能收费
+# 仅限直接运行，使用 systemd 时跳过下一行。核对并接受费用风险后才能申请，可能收费
 .venv/bin/python -IB oci_instance_grabber_v3.py
 ```
 
@@ -55,9 +65,22 @@ chmod 600 config.json
 
 - `pending` 表示可能已提交。超时、未知错误或崩溃后按实例自由格式标签 `grabber_task` 匹配状态中的 task，仅认领唯一匹配。零个或多个匹配时停下，在控制台检查实例、审计记录、卷和可见权限，等待同步后在原目录重新运行。确认未创建前不可另开任务。
 - `retry` 表示已明确返回容量不足或 429。重启保留剩余等待。仅同一进程内、同一请求被限流且令牌年龄小于 23 小时才复用。OCI [重试令牌](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/core/client/oci.core.ComputeClient.html#oci.core.ComputeClient.launch_instance) 通常 24 小时过期，也可提前失效。未知结果不会自动重放。`rejected` 表示明确拒绝，修复后手动再运行。
-- `accepted` 只按实例 ID 查询。每 15 秒检查一次，进入 RUNNING 后先保存 `done` 再尝试通知。通知失败或成功落盘后中断都不会补发或重建。`done` 在后续正常运行时直接退出。只读预检不会推进状态。
+- `accepted` 只按实例 ID 查询。每 15 秒检查一次，进入 RUNNING 后先保存 `done` 再尝试通知。通知配置异常或发送失败不会改变已保存的成功状态和退出码，也不会补发或重建。`done` 在后续正常运行时直接退出。只读预检不会推进状态。
 - 退出码 0 表示成功或只读检查通过，2 表示校验、权限或明确拒绝，3 表示达到总时限，4 表示需要人工核对，5 表示目录已锁，130 表示键盘中断。查询出错会停止，已有任务时保留状态。超时包括请求和等待时间，重启后重新计时。
-- 已移除无认证 HTTP /status。可选 [systemd 单元](oci-grabber.service) 默认使用 opc 和 /home/opc/Oracle_Grabber，安装前调整 User、WorkingDirectory、ExecStart，确保与手动运行共用目录。将单元放到 /etc/systemd/system 后执行 `sudo systemctl daemon-reload`，确认费用后按需 `sudo systemctl start oci-grabber`。使用 `journalctl -u oci-grabber -f` 查中文日志。Restart=no，异常需人工处理。若自行 enable，开机会再次进入任务检查。
+
+## 安装或替换 systemd 单元
+
+[样例单元](oci-grabber.service) 使用 opc 和 /home/opc/Oracle_Grabber。按实际情况调整 User、WorkingDirectory、ExecStart，确保手动运行和服务使用相同目录及解释器。完成旧任务核查后，将调整好的单元安装到 /etc/systemd/system/oci-grabber.service，再执行以下检查。
+
+```bash
+sudo systemctl daemon-reload
+systemctl show oci-grabber.service -p FragmentPath -p User -p WorkingDirectory -p ExecStart -p Restart
+systemctl is-enabled oci-grabber.service
+```
+
+核实生效路径、用户和启动命令，确认 Restart=no 且 is-enabled 显示 disabled（此时该检查返回非零）。若仍启用或路径不符，先停用并检查旧单元和覆盖配置。仅在确认没有未决任务、只读检查通过且接受费用风险后，执行 `sudo systemctl start oci-grabber.service` 手动启动，勿与命令行任务并行申请。
+
+已移除无认证 HTTP /status。使用 `journalctl -u oci-grabber -f` 查中文日志。异常需人工处理，若自行 enable，开机会再次进入任务检查。
 
 ## 断网回归
 

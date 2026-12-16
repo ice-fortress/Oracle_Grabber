@@ -198,9 +198,10 @@ def details(conf, ad, task, fd, meta):
 
 
 def notify(settings):
-    if settings.get("enabled") is not True:
-        return
     try:
+        # 配置格式错误和发送失败都只影响通知。
+        if settings.get("enabled") is not True:
+            return
         reply = requests.post(f"https://api.telegram.org/bot{settings['bot_token']}/sendMessage",
                               json={"chat_id": settings["chat_id"], "text": "OCI 实例已运行（RUNNING）。"},
                               timeout=8, allow_redirects=False)

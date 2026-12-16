@@ -160,6 +160,19 @@ class Grabber(unittest.TestCase):
         self.sleep.assert_called_once_with(15)
         self.client.launch_instance.assert_called_once()
 
+    def test_invalid_telegram_does_not_change_success(self):
+        for settings in (None, ["SECRET"], "SECRET", {"enabled": True}):
+            with self.subTest(settings_type=type(settings).__name__):
+                self.cfg["telegram"] = settings
+                self.state.unlink(missing_ok=True)
+                self.client.launch_instance.reset_mock()
+                result = self.invoke()
+                self.assertEqual(json.loads(self.state.read_text())["phase"], "done")
+                self.assertEqual(result, 0)
+                self.assertEqual(self.invoke(), 0)
+                self.client.launch_instance.assert_called_once()
+                self.http.post.assert_not_called()
+
     def test_unknown(self):
         self.client.launch_instance.side_effect = ServiceError(503)
         self.assertEqual(self.invoke(), 4)
