@@ -252,6 +252,27 @@ def retry_after(headers):
             return 0
 
 
+def submit_once(compute, body, token):
+    """只在本次创建调用中禁止 HTTP 重定向及 SDK 的响应头解析重试。"""
+    # SDK 在每次请求前读取环境变量，异常后还可能更换会话。
+    name = "OCI_HEADER_PARSING_ERROR_MAX_RETRIES"
+    previous = os.environ.get(name)
+    session = compute.base_client.session
+    redirects = session.max_redirects
+    try:
+        os.environ[name] = "0"
+        session.max_redirects = 0
+        return compute.launch_instance(
+            body, opc_retry_token=token, retry_strategy=oci.retry.NoneRetryStrategy()).data.id
+    finally:
+        if previous is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous
+        # 2.195.0 会把重定向限制复制给替换后的会话。
+        compute.base_client.session.max_redirects = redirects
+
+
 def launch(api, conf, retry, telegram, state, dry):
     meta = metadata(conf)
     low = number(retry.get("min_interval_seconds", 90))
@@ -279,8 +300,7 @@ def launch(api, conf, retry, telegram, state, dry):
         save(state)
         log(f"向故障域 {fd} 提交申请。")
         try:
-            instance = api.compute.launch_instance(
-                body, opc_retry_token=token, retry_strategy=oci.retry.NoneRetryStrategy()).data.id
+            instance = submit_once(api.compute, body, token)
         except oci.exceptions.ServiceError as error:
             if error.status == 429:
                 seconds = max(delay + random.uniform(0, delay * .1), retry_after(error.headers))

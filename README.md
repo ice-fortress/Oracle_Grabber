@@ -48,7 +48,7 @@ chmod 600 config.json
 | `instance_display_name`、`ssh_public_key` | 唯一名称和一行 OpenSSH 公钥（.pub），禁止填写 SSH 私钥。公钥注释会移除 |
 | `user_data_file`、`user_data` | 可选，文件优先。Base64 可逆，禁止放密码、令牌或私钥 |
 | `telegram` | 仅当 `enabled` 为 true 时使用 `bot_token`、`chat_id`。只发送中文运行成功通知，不发名称或 OCID |
-| `retry` | 容量等待 min_interval_seconds 至 max_interval_seconds（默认 90–120 秒）。429 使用 rate_limit_initial_backoff_seconds 到 rate_limit_max_backoff_seconds（默认 60 到 600 秒）的指数退避，另加最多 10% 抖动，并遵守更长的 Retry-After。max_duration_hours 默认每次进程 96 小时 |
+| `retry` | 容量等待 min_interval_seconds 至 max_interval_seconds（默认 90–120 秒）。同一进程内连续的创建请求收到 429 时，使用 rate_limit_initial_backoff_seconds 到 rate_limit_max_backoff_seconds（默认 60 到 600 秒）的指数退避，另加最多 10% 抖动，并遵守更长的 Retry-After。max_duration_hours 默认每次进程 96 小时 |
 
 旧配置的字段仍可用。缺少费用确认会阻止提交，缺少公网和通知开关均按关闭处理。当前工作目录存在旧版 `instance_details.json` 时停止。
 
@@ -63,8 +63,9 @@ chmod 600 config.json
 
 工作目录用 flock 互斥，锁只覆盖同一本地目录，无法协调其他目录或主机。提交前将任务标签、范围和请求摘要、阶段及 FD 原子写入权限 600 的 `grabber-state.json`。状态还可能包含重试时间和实例 OCID。保留此文件，不要通过删除它来重试。请求体、凭据和幂等令牌不落盘。
 
+- 单线程脚本仅在调用创建接口期间，将计算客户端当前会话的 `max_redirects` 和进程环境变量 `OCI_HEADER_PARSING_ERROR_MAX_RETRIES` 设为 0，调用结束后恢复。307、308 重定向或 SDK 抛出的响应头解析异常均按结果不明处理，不跟随重定向或换 FD 重发。
 - `pending` 表示可能已提交。超时、未知错误或崩溃后按实例自由格式标签 `grabber_task` 匹配状态中的 task，仅认领唯一匹配。零个或多个匹配时停下，在控制台检查实例、审计记录、卷和可见权限，等待同步后在原目录重新运行。确认未创建前不可另开任务。
-- `retry` 表示已明确返回容量不足或 429。重启保留剩余等待。仅同一进程内、同一请求被限流且令牌年龄小于 23 小时才复用。OCI [重试令牌](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/core/client/oci.core.ComputeClient.html#oci.core.ComputeClient.launch_instance) 通常 24 小时过期，也可提前失效。未知结果不会自动重放。`rejected` 表示明确拒绝，修复后手动再运行。
+- `retry` 表示已明确返回容量不足或 429。重启保留已排定的剩余等待，下一次创建遇到 429 时从初始退避重新起算。只读查询遇到 429 会停止。仅同一进程内、同一请求被限流且令牌年龄小于 23 小时才复用。OCI [重试令牌](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/core/client/oci.core.ComputeClient.html#oci.core.ComputeClient.launch_instance) 通常 24 小时过期，也可提前失效。未知结果不会自动重放。`rejected` 表示明确拒绝，修复后手动再运行。
 - `accepted` 只按实例 ID 查询。每 15 秒检查一次，进入 RUNNING 后先保存 `done` 再尝试通知。通知配置异常或发送失败不会改变已保存的成功状态和退出码，也不会补发或重建。`done` 在后续正常运行时直接退出。只读预检不会推进状态。
 - 退出码 0 表示成功或只读检查通过，2 表示校验、权限或明确拒绝，3 表示达到总时限，4 表示需要人工核对，5 表示目录已锁，130 表示键盘中断。查询出错会停止，已有任务时保留状态。超时包括请求和等待时间，重启后重新计时。
 
@@ -91,5 +92,15 @@ d=$(mktemp -d)
 env -i PATH="$PATH" HOME="$d" TMPDIR="$d" python3 -ISB test_grabber.py -v
 rmdir "$d"
 ```
+
+另有独立的真实 SDK 断网检查。用 Python 3.11 在不同虚拟环境中分别安装 `oci==2.120.0`、`oci==2.195.0` 及各自依赖和 `requests`，在每个环境中断网后运行以下命令。
+
+```bash
+d=$(mktemp -d)
+env -i PATH="$PATH" HOME="$d" TMPDIR="$d" python -IB sdk_transport_check.py -v
+rmdir "$d"
+```
+
+此检查使用合成密钥、真实签名及序列化，替换预检和 HTTP 传输，拦截 socket。分别在响应头重试变量未设置和设为 3 时，模拟 307、308 及注入 `HeaderParsingError`，核对创建 POST 次数、任务恢复和后续查询设置，并验证 429 与明确容量不足的处理。注入异常只能验证 SDK 收到该异常时的行为，不能证明真实畸形响应头一定触发异常，也未验证真实服务端受理、计费或其他 SDK 版本。
 
 项目采用 [MIT 许可](LICENSE)。
