@@ -1,138 +1,106 @@
-# Oracle Cloud Free Tier — ARM Instance Grabber
+# Oracle Grabber · 个人 fork
 
-Script Python pour obtenir une instance ARM Ampere A1 (VM.Standard.A1.Flex) sur Oracle Cloud dans une région saturée, où `LaunchInstance` retourne en boucle `Out of host capacity`.
+这个 Python 脚本在 OCI 主区域的一个既有子网中申请一台 `VM.Standard.A1.Flex`。只有明确容量不足才轮换同一可用域（AD）中的故障域（FD）。**默认禁止提交，预检通过也可能产生费用。**
 
-Il tente la création en continu avec un timing calibré sur le rate limit Oracle, une rotation des Fault Domains, et un backoff exponentiel sur 429.
+## 先核对费用
 
-## Pourquoi
+[Oracle Always Free](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm) 列出主区域 A1 每月 1,500 OCPU 时、9,000 GB 时，启动卷和块卷合计 200 GB。脚本采用这些数作为保守规划上限。按 31 天连续运行估算，1 核 6 GB 需要 744 OCPU 时和 4,464 GB 时。规则可能变化，以实际合同、订阅和控制台为准。
 
-Les ressources ARM gratuites (2 OCPU / 12 Go depuis juin 2026) d'Oracle sont très demandées. Dans plusieurs régions (Paris, Francfort, Londres...), la capacité est épuisée et il faut re-tenter pendant des heures/jours. Ce script automatise ça proprement :
+- 每次申请前查询目标 AD 的 [A1 服务限额](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/default.htm)，并分页统计目标区间内可见的 A1 实例（含停机）、块卷及所有 AD 的启动卷（含未挂载）。加入本次申请后超出规划上限、读取失败或发现同名实例都会停止。服务限额只说明可申请量，不保证免费或有机器。
+- 这份快照无法覆盖其他区间、当月已删除资源、容器、权限不可见的用量、并行申请、卷性能、镜像许可和流量费用。请在控制台核对全租户历史用量、剩余额度和试用到期影响，必要时设置区间配额。PAYG 超额可扣费。只有接受这些风险后才将 `oci.accept_billing_risk` 设为布尔值 `true`。此设置持续有效。
+- 申请会附带启动卷、主 VNIC 和私网 IP，可选公网 IP。脚本不会新建 VCN、子网、网关或修改路由和安全规则。预先检查空闲地址、路由、SSH 来源及私网访问方式。RUNNING 只表示实例在运行，SSH 和 cloud-init 可能尚未就绪。
 
-- **Stratégie "petit pied"** : commencer par 1 OCPU / 6 Go (configurable) maximise les chances ; il est possible de redimensionner plus tard.
-- **Rotation FD-1 → FD-2 → FD-3** : chaque Fault Domain a son propre pool — en essayer 3 triple les chances.
-- **Timing calibré** : Oracle limite `LaunchInstance` à ~1 requête / 120s / tenant. Le script envoie une tentative toutes les 90-120s pour rester sous le radar.
-- **Backoff 429 exponentiel** : 60s → 120s → 240s → 600s, reset après 2 succès d'affilée.
-- **Notifications Telegram** (optionnel) : démarrage, succès, timeout.
-- **Monitoring HTTP local** : `GET /status` en JSON sur `127.0.0.1:8080`, accessible via SSH tunnel.
+## 从旧版升级前
 
-## Prérequis
+**先停用旧单元，再替换文件。** `Restart=no` 只控制退出后的重启，不会取消旧单元已有的开机启动设置。以下以 `oci-grabber.service` 为例，若曾改名，请使用实际单元名。
 
-- Un compte Oracle Cloud (Free Tier ou Pay As You Go — **PAYG a une meilleure priorité** sur les ARM).
-- Une VM déjà active dans le tenant (micro x86 free tier = parfait) pour faire tourner le script 24/7.
-- Une clé API OCI configurée dans `~/.oci/config` ([doc officielle](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/sdkconfig.htm)).
-- Python 3.9+ sur la VM.
-- (Optionnel) Un bot Telegram — créé via [@BotFather](https://t.me/BotFather).
+1. 用 `systemctl cat oci-grabber.service` 和 `systemctl show oci-grabber.service -p FragmentPath -p User -p WorkingDirectory -p ExecStart` 定位旧单元及覆盖配置，记下实际工作目录。
+2. 执行 `sudo systemctl disable --now oci-grabber.service`，用 `systemctl is-active oci-grabber.service` 和 `systemctl is-enabled oci-grabber.service` 确认已停止且不再开机启动。也要停止手动运行的旧进程。
+3. 在旧 WorkingDirectory 核对并保留 `instance_details.json`、已有的 `grabber-state.json` 及任务日志。在 OCI 控制台核对实例、遗留卷和审计记录。若已经创建，停止再次申请。即使本地没有记录，也须先确认没有未决请求，结果不明时不要启动新任务。
 
-## Installation
+锁和记录检查只保护同一工作目录。例如旧版使用 `/home/opc`，新版样例使用 `/home/opc/Oracle_Grabber`，子目录运行时看不到父目录中的成功记录。脚本不会搜索用户目录或自动删除旧记录。已有未完成任务应在原目录按下文对账，切勿通过切换目录绕过保护。
+
+## 配置与只读检查
+
+使用 Linux、Python 3.9+ 和独立普通用户。一个可信本地工作目录只放一个任务。升级用户先完成上面的旧任务核查。
 
 ```bash
-git clone https://github.com/Rafboul1/Oracle_Grabber.git
+git clone https://github.com/ice-fortress/Oracle_Grabber.git
 cd Oracle_Grabber
-pip install -r requirements.txt
-cp config.example.json config.json
+umask 077
+chmod 700 .
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+# 仅首次安装时创建，保留已有配置
+test -e config.json || cp config.example.json config.json
+chmod 600 config.json
 ```
 
-Éditez `config.json` avec les valeurs :
+编辑 config.json，参考 [完整样例](config.example.json)。配置、[OCI profile](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/sdkconfig.htm)、API 签名私钥及可选启动文件须为当前用户拥有的普通文件，权限 600，不能使用符号链接。秘密和 cloud-init 文件放在仓库外，避免提交。仅授予所需的读取区域、AD、镜像、规格、子网、实例、卷、服务限额以及实际申请时启动实例和使用对应网络与卷的权限。
 
-- `oci.compartment_id` — OCID de le compartment (tenancy OCID fonctionne)
-- `oci.subnet_id` — OCID d'un subnet public dans la région cible
-- `oci.image_id` — OCID d'une image ARM compatible (Ubuntu, Oracle Linux...) dans la région
-- `oci.ssh_public_key` — la clé publique SSH
-- `oci.ocpus` / `memory_in_gbs` — configuration de l'instance cible (1/6 conseillé pour démarrer)
-- `telegram.enabled` — `false` si vous ne voulez pas de notifs
+| 字段 | 填写方式 |
+| --- | --- |
+| `oci.config_file_path`、`config_profile` | 例如 `~/.oci/config` 和 `DEFAULT`，profile 的 region 须为主区域，key_file 指向 API 签名私钥 |
+| `compartment_id`、`availability_domain` | 目标区间 OCID，可用域全名或精确短名如 `AD-1`，不再回退到首个 AD |
+| `subnet_id`、`assign_public_ip` | 已有区域子网或同 AD 的专属子网。默认 false。需要公网时显式设 true，并确保子网允许 |
+| `image_id`、`shape` | 当前区域 ARM 镜像 OCID，仅支持 A1 Flex，按 OCI 镜像和 AD 对兼容规格的筛选结果校验 |
+| `ocpus`、`memory_in_gbs`、`boot_volume_size_in_gbs` | 默认 1、6、50。用正整数，启动卷至少 50 GB 且能容纳镜像 |
+| `instance_display_name`、`ssh_public_key` | 唯一名称和一行 OpenSSH 公钥（.pub），禁止填写 SSH 私钥。公钥注释会移除 |
+| `user_data_file`、`user_data` | 可选，文件优先。Base64 可逆，禁止放密码、令牌或私钥 |
+| `telegram` | 仅当 `enabled` 为 true 时使用 `bot_token`、`chat_id`。只发送中文运行成功通知，不发名称或 OCID |
+| `retry` | 容量等待 min_interval_seconds 至 max_interval_seconds（默认 90–120 秒）。同一进程内连续的创建请求收到 429 时，使用 rate_limit_initial_backoff_seconds 到 rate_limit_max_backoff_seconds（默认 60 到 600 秒）的指数退避，另加最多 10% 抖动，并遵守更长的 Retry-After。max_duration_hours 默认每次进程 96 小时 |
 
-## Usage
-
-### Run local (foreground)
+旧配置的字段仍可用。缺少费用确认会阻止提交，缺少公网和通知开关均按关闭处理。当前工作目录存在旧版 `instance_details.json` 时停止。
 
 ```bash
-python3 oci_instance_grabber_v3.py
+# 访问真实 OCI 只读 API，不写任务状态、不发通知、不建资源
+.venv/bin/python -IB oci_instance_grabber_v3.py --dry-run
+# 仅限直接运行，使用 systemd 时跳过下一行。核对并接受费用风险后才能申请，可能收费
+.venv/bin/python -IB oci_instance_grabber_v3.py
 ```
 
-Le script tourne jusqu'à succès, timeout (`max_duration_hours`), ou `Ctrl+C`. Au succès il écrit `instance_details.json` avec l'OCID de l'instance créée.
+## 重启、对账与监控
 
-### Deploy en service systemd (production 24/7)
+工作目录用 flock 互斥，锁只覆盖同一本地目录，无法协调其他目录或主机。提交前将任务标签、范围和请求摘要、阶段及 FD 原子写入权限 600 的 `grabber-state.json`。状态还可能包含重试时间和实例 OCID。保留此文件，不要通过删除它来重试。请求体、凭据和幂等令牌不落盘。
 
-Sur ta VM :
+- 单线程脚本仅在调用创建接口期间，将计算客户端当前会话的 `max_redirects` 和进程环境变量 `OCI_HEADER_PARSING_ERROR_MAX_RETRIES` 设为 0，调用结束后恢复。307、308 重定向或 SDK 抛出的响应头解析异常均按结果不明处理，不跟随重定向或换 FD 重发。
+- `pending` 表示可能已提交。超时、未知错误或崩溃后按实例自由格式标签 `grabber_task` 匹配状态中的 task，仅认领唯一匹配。零个或多个匹配时停下，在控制台检查实例、审计记录、卷和可见权限，等待同步后在原目录重新运行。确认未创建前不可另开任务。
+- `retry` 表示已明确返回容量不足或 429。重启保留已排定的剩余等待，下一次创建遇到 429 时从初始退避重新起算。只读查询遇到 429 会停止。仅同一进程内、同一请求被限流且令牌年龄小于 23 小时才复用。OCI [重试令牌](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/core/client/oci.core.ComputeClient.html#oci.core.ComputeClient.launch_instance) 通常 24 小时过期，也可提前失效。未知结果不会自动重放。`rejected` 表示明确拒绝，修复后手动再运行。
+- `accepted` 只按实例 ID 查询。每 15 秒检查一次，进入 RUNNING 后先保存 `done` 再尝试通知。通知配置异常或发送失败不会改变已保存的成功状态和退出码，也不会补发或重建。`done` 在后续正常运行时直接退出。只读预检不会推进状态。
+- 退出码 0 表示成功或只读检查通过，2 表示校验、权限或明确拒绝，3 表示达到总时限，4 表示需要人工核对，5 表示目录已锁，130 表示键盘中断。查询出错会停止，已有任务时保留状态。超时包括请求和等待时间，重启后重新计时。
+
+## 安装或替换 systemd 单元
+
+[样例单元](oci-grabber.service) 使用 opc 和 /home/opc/Oracle_Grabber。按实际情况调整 User、WorkingDirectory、ExecStart，确保手动运行和服务使用相同目录及解释器。完成旧任务核查后，将调整好的单元安装到 /etc/systemd/system/oci-grabber.service，再执行以下检查。
 
 ```bash
-# 1. Copier les fichiers
-scp oci_instance_grabber_v3.py config.json user@la-vm:~/
-scp oci-grabber.service user@la-vm:/tmp/
-
-# 2. SSH sur la VM, adapter le service (User + WorkingDirectory selon distro)
-ssh user@la-vm
-sudo cp /tmp/oci-grabber.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable oci-grabber
-sudo systemctl start oci-grabber
-
-# 3. Suivre les logs
-journalctl -u oci-grabber -f
+systemctl show oci-grabber.service -p FragmentPath -p User -p WorkingDirectory -p ExecStart -p Restart
+systemctl is-enabled oci-grabber.service
 ```
 
-### Monitoring via SSH tunnel
+核实生效路径、用户和启动命令，确认 Restart=no 且 is-enabled 显示 disabled（此时该检查返回非零）。若仍启用或路径不符，先停用并检查旧单元和覆盖配置。仅在确认没有未决任务、只读检查通过且接受费用风险后，执行 `sudo systemctl start oci-grabber.service` 手动启动，勿与命令行任务并行申请。
 
-Depuis la machine locale :
+已移除无认证 HTTP /status。使用 `journalctl -u oci-grabber -f` 查中文日志。异常需人工处理，若自行 enable，开机会再次进入任务检查。
+
+## 断网回归
+
+Python 3.11+ 下在仓库根目录执行。测试使用临时目录、假凭据、SDK 和 HTTP 桩及 socket 审计拦截，不需要安装依赖。未覆盖真实签名、云端权限、计费、密钥解析库、网络和 systemd 行为。
 
 ```bash
-ssh -L 8080:localhost:8080 user@la-vm
-curl http://localhost:8080/status
+d=$(mktemp -d)
+env -i PATH="$PATH" HOME="$d" TMPDIR="$d" python3 -ISB test_grabber.py -v
+rmdir "$d"
 ```
 
-Retourne un JSON avec : `status`, `attempt`, `uptime`, `last_fault_domain`, `last_error`, `rate_limited_count`, `current_backoff_sec`, `result`.
+另有独立的真实 SDK 断网检查。用 Python 3.11 在不同虚拟环境中分别安装 `oci==2.120.0`、`oci==2.195.0` 及各自依赖和 `requests`，在每个环境中断网后运行以下命令。
 
-## Configuration
-
-Le fichier `config.json` est découpé en 3 sections :
-
-| Section | Clé | Description |
-|---------|-----|-------------|
-| `oci` | `config_file_path` | Chemin du fichier de config OCI (par défaut `~/.oci/config`) |
-| `oci` | `config_profile` | Profil OCI à utiliser (par défaut `DEFAULT`) |
-| `oci` | `compartment_id` | OCID du compartment cible |
-| `oci` | `availability_domain` | Nom court de l'AD (ex. `AD-1`) — le script trouve le nom complet auto |
-| `oci` | `subnet_id` / `image_id` | OCIDs réseau et image |
-| `oci` | `shape` | `VM.Standard.A1.Flex` pour ARM, `VM.Standard.E2.1.Micro` pour x86 |
-| `oci` | `ocpus` / `memory_in_gbs` | Config de l'instance cible |
-| `oci` | `boot_volume_size_in_gbs` | Taille du disque (défaut 50) |
-| `oci` | `ssh_public_key` | Clé SSH injectée dans l'instance |
-| `oci` | `instance_display_name` | Nom affiché dans la console OCI |
-| `oci` | `user_data_file` | Chemin vers un script (ex: `.sh`) pour cloud-init |
-| `oci` | `user_data` | Script cloud-init directement en ligne (alternative à `user_data_file`) |
-| `telegram` | `enabled` | `true`/`false` — désactive tout le flux Telegram |
-| `telegram` | `bot_token` / `chat_id` | Credentials du bot |
-| `retry` | `min_interval_seconds` / `max_interval_seconds` | Sleep aléatoire entre tentatives (défaut 90-120) |
-| `retry` | `rate_limit_initial_backoff_seconds` / `rate_limit_max_backoff_seconds` | Backoff 429 |
-| `retry` | `max_duration_hours` | Durée max avant arrêt auto (défaut 96h) |
-
-## Limitations et choix
-
-- **Pas de re-provisioning** : au succès, le script écrit `instance_details.json` et s'arrête. La configuration post-création (install Docker, etc.) est à votre charge.
-- **Un seul shape par run** : pour tenter plusieurs configs (1/6, 2/12...), lance plusieurs processus ou modifie `config.json` entre deux runs.
-- **Pas de gestion des quotas** : si vous dépassez votre quota `LimitExceeded`, le script s'arrête (comportement volontaire).
-
-## Automatisation (Cloud-Init)
-
-Vous pouvez passer un script `user_data` pour configurer la VM dès son premier démarrage (ex: installer Docker, configurer un firewall). 
-
-Exemple de fichier `cloud-init.sh` :
 ```bash
-#!/bin/bash
-apt-get update
-apt-get install -y docker.io
-systemctl enable --now docker
+d=$(mktemp -d)
+env -i PATH="$PATH" HOME="$d" TMPDIR="$d" python -IB sdk_transport_check.py -v
+rmdir "$d"
 ```
 
-Puis référencez-le dans votre `config.json` :
-```json
-"user_data_file": "cloud-init.sh"
-```
+此检查使用合成密钥、真实签名及序列化，替换预检和 HTTP 传输，拦截 socket。分别在响应头重试变量未设置和设为 3 时，模拟 307、308 及注入 `HeaderParsingError`，核对创建 POST 次数、任务恢复和后续查询设置，并验证 429 与明确容量不足的处理。注入异常只能验证 SDK 收到该异常时的行为，不能证明真实畸形响应头一定触发异常，也未验证真实服务端受理、计费或其他 SDK 版本。
 
-## Disclaimer
-
-Ce script envoie une requête toutes les 90-120s à l'API Oracle. C'est conforme à l'usage normal de l'API (bien en-dessous des limites documentées) mais **respecte les [Terms of Service Oracle Cloud](https://www.oracle.com/legal/cloud-services-agreement.html)**. L'auteur décline toute responsabilité en cas d'usage abusif.
-
-## License
-
-MIT — voir [LICENSE](LICENSE).
+项目采用 [MIT 许可](LICENSE)。
