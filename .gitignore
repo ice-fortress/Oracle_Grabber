@@ -26,3 +26,11 @@ CLAUDE.md
 AGENTS.md
 STATUS.md
 JOURNAL.md
+
+grabber-state.json
+*.pem
+*.key
+id_rsa
+id_ed25519
+cloud-init*
+user_data*
